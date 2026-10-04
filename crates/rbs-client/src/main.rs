@@ -1,6 +1,7 @@
 //! `rbs` CLI and the `cargo` shim (same binary; dispatched on `argv[0]`).
 
 mod backend;
+mod cargo_args;
 mod local;
 mod real_cargo;
 mod self_spawn;
@@ -271,7 +272,10 @@ async fn run_chain(
     mode: Option<Mode>,
     cargo_policy: bool,
 ) -> anyhow::Result<i32> {
-    let cwd = std::env::current_dir().context("cannot determine cwd")?;
+    let process_cwd = std::env::current_dir().context("cannot determine cwd")?;
+    // cargo's `-C <dir>` makes cargo act as if started in <dir>, so config,
+    // pin and workspace discovery (and the job's cwd) all follow it.
+    let cwd = cargo_args::effective_cwd(&process_cwd, &argv);
     let mut cfg = rbs_config::load(&cwd).context("loading config")?;
     if let Some(m) = mode {
         cfg.policy.mode = m;

@@ -16,15 +16,25 @@ use rbs_sync::SyncError;
 use rbs_toolchain::ToolchainError;
 
 use crate::backend::{Backend, RemoteProbe, select};
+#[cfg(test)]
+use crate::cargo_args::toolchain_override_token;
+use crate::cargo_args::{CargoArgs, PassthroughReason, passthrough_reason};
 use crate::real_cargo::SHIM_ACTIVE_ENV;
 use crate::transport::{Conn, Transport, TransportError, hello, probe_with_timeout};
 
 /// Everything the flow needs to know about this invocation.
 #[derive(Debug, Clone)]
 pub struct ShimInput {
-    /// Absolute working directory (mirrored on the remote).
+    /// Absolute *effective* working directory: the process cwd with cargo's
+    /// `-C <dir>` already applied ([`crate::cargo_args::effective_cwd`]).
+    /// Everything cwd-dependent uses it: config/pin discovery, toolchain
+    /// fingerprint, workspace root (rsync source, kache pull), the job's
+    /// remote cwd and the store-touch workspace.
     pub cwd: PathBuf,
-    /// Full argv; `argv[0]` is `"cargo"` for the shim, arbitrary for `rbs exec`.
+    /// Full argv as given; `argv[0]` is `"cargo"` for the shim, arbitrary for
+    /// `rbs exec`. Locally exec'd cargo always gets it verbatim (`-C`
+    /// included, resolved against the unchanged process cwd); jobs get
+    /// [`ShimInput::job_argv`].
     pub argv: Vec<String>,
     pub cfg: Config,
     pub tty: bool,
@@ -51,10 +61,14 @@ pub struct ShimInput {
 }
 
 impl ShimInput {
-    /// Build from the process environment for `argv` (already including `argv[0]`).
+    /// Build from the process environment for `argv` (already including
+    /// `argv[0]`). `cwd` must already be the effective cwd
+    /// ([`crate::cargo_args::effective_cwd`]).
     pub fn from_env(cwd: PathBuf, argv: Vec<String>, cfg: Config, cargo_policy: bool) -> Self {
         let pinned = rbs_toolchain::find_toolchain_file(&cwd).is_some();
-        let toolchain_override = toolchain_override_token(&argv).map(str::to_string);
+        let toolchain_override = CargoArgs::parse(&argv)
+            .and_then(|c| c.toolchain)
+            .map(str::to_string);
         use std::io::IsTerminal;
         let vars: Vec<(String, String)> = std::env::vars().collect();
         let env = rbs_config::filter_env(
@@ -79,20 +93,34 @@ impl ShimInput {
         }
     }
 
-    /// The real cargo subcommand, skipping an optional leading `+toolchain`
-    /// override token (`argv[1]`, recognized by its `+` prefix — the only
-    /// position cargo's own `+toolchain` grammar allows it in). Whatever
-    /// comes after that — the real subcommand, or a leading flag like `-v`
-    /// if one is present — is handled exactly as it already was when there
-    /// was no override: [`is_passthrough`]'s `starts_with('-')` case covers
-    /// leading flags in both the with- and without-override case alike.
+    /// The parsed cargo command line; `None` when `argv[0]` is not cargo
+    /// (`rbs exec -- <anything else>`).
+    fn cargo_args(&self) -> Option<CargoArgs<'_>> {
+        CargoArgs::parse(&self.argv)
+    }
+
+    /// The real cargo subcommand, found behind the optional `+toolchain`
+    /// override and every leading global option (`-Z`, `-C`, `--config`,
+    /// `--locked`, `-v`, …). `None` for info flags, unrecognised flags, a
+    /// missing subcommand, or a non-cargo argv.
     fn subcommand(&self) -> Option<&str> {
-        let start = if self.toolchain_override.is_some() {
-            2
-        } else {
-            1
-        };
-        self.argv.get(start).map(String::as_str)
+        self.cargo_args().and_then(|c| c.subcommand())
+    }
+
+    /// Why this invocation must run the real cargo locally, if it must.
+    fn passthrough(&self) -> Option<PassthroughReason<'_>> {
+        let args = self.cargo_args()?;
+        passthrough_reason(args.head, PASSTHROUGH_SUBCOMMANDS)
+    }
+
+    /// The argv a backend job runs: `argv` minus cargo's `-C <dir>` (the job
+    /// runs *in* that directory, see [`ShimInput::cwd`]); every other token,
+    /// `+toolchain` and `-Z` flags included, is forwarded unchanged.
+    fn job_argv(&self) -> Vec<String> {
+        match self.cargo_args() {
+            Some(c) => c.job_argv(),
+            None => self.argv.clone(),
+        }
     }
 
     /// A mismatch is a hard error (no fallback) when the workspace is pinned
@@ -103,15 +131,6 @@ impl ShimInput {
     fn hard_mismatch(&self) -> bool {
         self.pinned || self.toolchain_override.is_some()
     }
-}
-
-/// `argv[1]`, if it is a `+toolchain` override (starts with `+` and has at
-/// least one character after it) — the only position cargo's `+toolchain`
-/// syntax recognizes it in; a `+` anywhere else is just a literal argument.
-fn toolchain_override_token(argv: &[String]) -> Option<&str> {
-    argv.get(1)
-        .and_then(|s| s.strip_prefix('+'))
-        .filter(|s| !s.is_empty())
 }
 
 /// Cargo subcommands that compile (and therefore use the workspace's kache
@@ -213,18 +232,12 @@ pub const PASSTHROUGH_SUBCOMMANDS: &[&str] = &[
     "clean",
 ];
 
-/// `None` (bare `cargo`), a leading flag (`-V`, `--list`, `--version`), or a
-/// subcommand in [`PASSTHROUGH_SUBCOMMANDS`] → run the real cargo locally.
-pub fn is_passthrough(sub: Option<&str>) -> bool {
-    match sub {
-        None => true,
-        Some(s) => s.starts_with('-') || PASSTHROUGH_SUBCOMMANDS.contains(&s),
-    }
-}
-
 pub async fn run<H: Hooks>(input: ShimInput, hooks: &H) -> i32 {
     let mode = input.cfg.policy.mode;
     let sub = input.subcommand().map(str::to_string);
+    if let Some(dir) = input.cargo_args().and_then(|c| c.chdir) {
+        tracing::debug!(chdir = dir, cwd = %input.cwd.display(), "cargo -C: job runs in the -C directory");
+    }
 
     // Exec replaces the process, so for locally exec'd builds the touch must
     // be spawned *before* the exec (the detached child outlives it).
@@ -239,15 +252,17 @@ pub async fn run<H: Hooks>(input: ShimInput, hooks: &H) -> i32 {
         touch_before_exec(&input.cwd);
         return hooks.exec_local(&input.argv);
     }
-    if input.cargo_policy && is_passthrough(sub.as_deref()) {
-        tracing::debug!(argv = ?input.argv, "non-build cargo invocation; running locally");
+    if input.cargo_policy
+        && let Some(reason) = input.passthrough()
+    {
+        tracing::info!(reason = %reason, argv = ?input.argv, "passthrough: running real cargo locally");
         return hooks.exec_local(&input.argv);
     }
     if input.cargo_policy
         && let Some(s) = &sub
         && input.cfg.policy.local_subcommands.iter().any(|l| l == s)
     {
-        tracing::debug!(subcommand = %s, "local_subcommands bypass; running locally");
+        tracing::info!(reason = "local_subcommands", subcommand = %s, argv = ?input.argv, "passthrough: running real cargo locally");
         touch_before_exec(&input.cwd);
         return hooks.exec_local(&input.argv);
     }
@@ -298,7 +313,7 @@ pub async fn run<H: Hooks>(input: ShimInput, hooks: &H) -> i32 {
 
     let request = JobRequest {
         cwd: input.cwd.clone(),
-        argv: input.argv.clone(),
+        argv: input.job_argv(),
         env: job_env(&input.env),
         toolchain,
         toolchain_override: input.toolchain_override.clone(),
@@ -577,6 +592,10 @@ mod tests {
         err: Vec<u8>,
         /// Every `toolchain` argument `fingerprint()` was called with.
         fingerprinted_with: Vec<Option<String>>,
+        /// Every `cwd` argument `fingerprint()` was called with.
+        fingerprinted_in: Vec<PathBuf>,
+        /// Every `cwd` argument `workspace_root()` was called with.
+        roots_from: Vec<PathBuf>,
     }
 
     struct TestHooks {
@@ -617,12 +636,13 @@ mod tests {
         }
         fn fingerprint(
             &self,
-            _cwd: &Path,
+            cwd: &Path,
             toolchain: Option<&str>,
         ) -> Result<ToolchainFingerprint, ToolchainError> {
-            self.calls()
-                .fingerprinted_with
-                .push(toolchain.map(str::to_string));
+            let mut calls = self.calls();
+            calls.fingerprinted_with.push(toolchain.map(str::to_string));
+            calls.fingerprinted_in.push(cwd.to_path_buf());
+            drop(calls);
             self.fingerprint
                 .clone()
                 .map_err(|field| ToolchainError::Parse {
@@ -630,6 +650,7 @@ mod tests {
                 })
         }
         async fn workspace_root(&self, cwd: &Path) -> Result<PathBuf, SyncError> {
+            self.calls().roots_from.push(cwd.to_path_buf());
             Ok(cwd.to_path_buf())
         }
         async fn push(&self, root: &Path, host: &str) -> Result<(), SyncError> {
@@ -680,8 +701,11 @@ mod tests {
         // tests that pass `+toolchain` in `args` get it populated for free
         // instead of duplicating the parsing rule.
         let toolchain_override = toolchain_override_token(&argv).map(str::to_string);
+        // Likewise apply `-C` the way `run_chain` does (the process cwd is
+        // always `/w`; a `-C` dir that does not exist resolves lexically).
+        let cwd = crate::cargo_args::effective_cwd(Path::new("/w"), &argv);
         ShimInput {
-            cwd: PathBuf::from("/w"),
+            cwd,
             argv,
             cfg,
             tty: false,
@@ -861,17 +885,49 @@ mod tests {
         assert!(calls.pulls.is_empty());
     }
 
+    fn is_passthrough(args: &[&str]) -> bool {
+        input(args, Mode::Auto).passthrough().is_some()
+    }
+
     #[test]
     fn passthrough_table() {
-        assert!(is_passthrough(None));
-        assert!(is_passthrough(Some("-V")));
-        assert!(is_passthrough(Some("--version")));
-        assert!(is_passthrough(Some("metadata")));
-        assert!(is_passthrough(Some("locate-project")));
-        assert!(!is_passthrough(Some("build")));
-        assert!(!is_passthrough(Some("test")));
-        assert!(!is_passthrough(Some("check")));
-        assert!(!is_passthrough(Some("clippy")));
+        assert!(is_passthrough(&[]));
+        assert!(is_passthrough(&["-V"]));
+        assert!(is_passthrough(&["--version"]));
+        assert!(is_passthrough(&["metadata"]));
+        assert!(is_passthrough(&["locate-project"]));
+        assert!(!is_passthrough(&["build"]));
+        assert!(!is_passthrough(&["test"]));
+        assert!(!is_passthrough(&["check"]));
+        assert!(!is_passthrough(&["clippy"]));
+    }
+
+    #[test]
+    fn passthrough_table_with_global_flags() {
+        for args in [
+            &["--list"][..],
+            &["-h"],
+            &["--help"],
+            &["--explain", "E0308"],
+            &["+nightly", "-V"],
+            &["-C", "/wt"],
+            &["-Zunstable-options", "-C", "/wt"],
+            &["-Zunstable-options", "-C", "/wt", "metadata"],
+            &["--locked", "fmt"],
+            &["--bogus", "build"],
+        ] {
+            assert!(is_passthrough(args), "{args:?}");
+        }
+        for args in [
+            &["-Zunstable-options", "-C", "/wt", "test", "-p", "x"][..],
+            &["--config", "k=v", "check"],
+            &["+nightly", "build"],
+            &["-v", "build"],
+            &["+stable", "-v", "build"],
+            &["--locked", "--offline", "-q", "--color", "never", "clippy"],
+        ] {
+            assert!(!is_passthrough(args), "{args:?}");
+        }
     }
 
     #[tokio::test]
@@ -1297,63 +1353,183 @@ mod tests {
         assert_eq!(local.connect_count(), 0, "no local fallback");
     }
 
+    // --- cargo global options before the subcommand ---
+
+    /// Run a successful remote job for `args` and return (hooks, remote).
+    async fn run_remote_ok(args: &[&str]) -> (TestHooks, FakeTransport, i32) {
+        let mut script = vec![hello_msg("node0"), status_msg(true)];
+        script.extend(job_events(0));
+        let remote = FakeTransport::scripted(script);
+        let hooks = TestHooks::new(Some(remote.clone()), None);
+        let code = run(input(args, Mode::Auto), &hooks).await;
+        (hooks, remote, code)
+    }
+
+    fn submitted(remote: &FakeTransport) -> JobRequest {
+        match remote.sent().into_iter().find_map(|m| match m {
+            ClientMessage::Submit(r) => Some(r),
+            _ => None,
+        }) {
+            Some(r) => r,
+            None => panic!("no Submit was sent"),
+        }
+    }
+
+    fn owned(args: &[&str]) -> Vec<String> {
+        args.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn chdir_test_goes_remote_in_the_chdir_dir() {
+        let args = ["-Zunstable-options", "-C", "/wt", "test", "-p", "foo"];
+        let (hooks, remote, code) = run_remote_ok(&args).await;
+        assert_eq!(code, 0);
+        assert_eq!(remote.connect_count(), 1, "must reach the remote");
+        let req = submitted(&remote);
+        assert_eq!(req.cwd, PathBuf::from("/wt"), "-C dir is the remote cwd");
+        assert_eq!(
+            req.argv,
+            owned(&["cargo", "-Zunstable-options", "test", "-p", "foo"]),
+            "-C is dropped, -Zunstable-options and the rest forwarded"
+        );
+        let calls = hooks.calls();
+        assert_eq!(calls.roots_from, vec![PathBuf::from("/wt")]);
+        assert_eq!(
+            calls.pushes,
+            vec![(PathBuf::from("/wt"), "node0".to_string())]
+        );
+        assert_eq!(calls.fingerprinted_in, vec![PathBuf::from("/wt")]);
+        assert_eq!(calls.touches, vec![PathBuf::from("/wt")]);
+        assert!(calls.exec.is_empty());
+    }
+
     #[test]
-    fn is_passthrough_treats_leading_flag_after_override_like_without_one() {
-        // `cargo +stable -v build`: argv[1] is the override, so the
-        // "subcommand" position is argv[2] == "-v" — a leading flag, handled
-        // identically to `cargo -v build` (no override): run the real cargo
-        // locally rather than guessing where the real subcommand is.
-        assert!(is_passthrough(Some("-v")));
+    fn effective_cwd_is_the_chdir_dir() {
+        assert_eq!(
+            input(&["-Zunstable-options", "-C", "/wt", "build"], Mode::Auto).cwd,
+            PathBuf::from("/wt")
+        );
+        assert_eq!(
+            input(&["-Zunstable-options", "-C", "sub", "build"], Mode::Auto).cwd,
+            PathBuf::from("/w/sub"),
+            "relative -C resolves against the process cwd"
+        );
+        assert_eq!(input(&["build"], Mode::Auto).cwd, PathBuf::from("/w"));
     }
 
     #[tokio::test]
-    async fn toolchain_override_with_leading_flag_before_subcommand_is_passthrough() {
-        let remote = FakeTransport::scripted(vec![hello_msg("node0"), status_msg(true)]);
-        let hooks = TestHooks::new(Some(remote.clone()), Some(FakeTransport::default()));
-        let hooks = TestHooks {
-            exec_code: 0,
-            ..hooks
-        };
-        let code = run(input(&["+stable", "-v", "build"], Mode::Auto), &hooks).await;
+    async fn chdir_build_pulls_in_chdir_and_relinks_with_the_original_argv() {
+        let args = [
+            "+nightly",
+            "-Zunstable-options",
+            "-C/wt",
+            "build",
+            "--release",
+        ];
+        let (hooks, remote, code) = run_remote_ok(&args).await;
         assert_eq!(code, 0);
+        let req = submitted(&remote);
+        assert_eq!(req.cwd, PathBuf::from("/wt"));
         assert_eq!(
-            remote.connect_count(),
-            0,
-            "a leading flag after the override is passthrough, same as without one"
+            req.argv,
+            owned(&[
+                "cargo",
+                "+nightly",
+                "-Zunstable-options",
+                "build",
+                "--release"
+            ])
         );
+        assert_eq!(req.toolchain_override.as_deref(), Some("nightly"));
+        let calls = hooks.calls();
+        assert_eq!(calls.pulls, vec![PathBuf::from("/wt")]);
+        let mut local = owned(&["cargo"]);
+        local.extend(owned(&args));
         assert_eq!(
-            hooks.calls().exec,
-            vec![vec![
-                "cargo".to_string(),
-                "+stable".to_string(),
-                "-v".to_string(),
-                "build".to_string(),
-            ]],
-            "the full invocation, override included, must still reach the real cargo"
+            calls.exec,
+            vec![local],
+            "the local relink runs the real cargo with -C intact (process cwd unchanged)"
         );
     }
 
     #[tokio::test]
-    async fn leading_flag_without_override_is_still_passthrough() {
-        // Regression guard: unrelated to this fix, but the combination test
-        // above only means something if the override-less case still
-        // behaves the same way it always did.
-        let remote = FakeTransport::scripted(vec![hello_msg("node0"), status_msg(true)]);
-        let hooks = TestHooks::new(Some(remote.clone()), Some(FakeTransport::default()));
-        let hooks = TestHooks {
-            exec_code: 0,
-            ..hooks
-        };
-        let code = run(input(&["-v", "build"], Mode::Auto), &hooks).await;
+    async fn config_and_other_globals_are_forwarded_unchanged() {
+        let args = [
+            "--config",
+            "k=v",
+            "--locked",
+            "-vv",
+            "--color=never",
+            "check",
+        ];
+        let (_hooks, remote, code) = run_remote_ok(&args).await;
         assert_eq!(code, 0);
-        assert_eq!(remote.connect_count(), 0);
-        assert_eq!(
-            hooks.calls().exec,
-            vec![vec![
-                "cargo".to_string(),
-                "-v".to_string(),
-                "build".to_string(),
-            ]]
-        );
+        let req = submitted(&remote);
+        assert_eq!(req.cwd, PathBuf::from("/w"));
+        let mut want = owned(&["cargo"]);
+        want.extend(owned(&args));
+        assert_eq!(req.argv, want);
+    }
+
+    #[tokio::test]
+    async fn leading_verbose_flag_no_longer_forces_passthrough() {
+        for args in [&["-v", "build"][..], &["+stable", "-v", "build"]] {
+            let (hooks, remote, code) = run_remote_ok(args).await;
+            assert_eq!(code, 0, "{args:?}");
+            assert_eq!(remote.connect_count(), 1, "{args:?}");
+            let mut want = owned(&["cargo"]);
+            want.extend(owned(args));
+            assert_eq!(submitted(&remote).argv, want, "{args:?}");
+            // `build` → post-build relink with the same argv.
+            assert_eq!(hooks.calls().exec, vec![want], "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chdir_without_subcommand_and_info_flags_stay_local() {
+        for args in [
+            &["-Zunstable-options", "-C", "/wt"][..],
+            &["-C", "/wt", "--version"],
+            &["--list"],
+            &["--explain", "E0308"],
+            &["-Zunstable-options", "-C", "/wt", "metadata"],
+        ] {
+            let remote = FakeTransport::scripted(vec![hello_msg("node0"), status_msg(true)]);
+            let hooks = TestHooks::new(Some(remote.clone()), Some(FakeTransport::default()));
+            let code = run(input(args, Mode::Auto), &hooks).await;
+            assert_eq!(code, 0, "{args:?}");
+            assert_eq!(remote.connect_count(), 0, "{args:?}");
+            let mut want = owned(&["cargo"]);
+            want.extend(owned(args));
+            let calls = hooks.calls();
+            assert_eq!(calls.exec, vec![want], "{args:?}: full argv, -C included");
+            assert!(calls.touches.is_empty(), "{args:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn chdir_run_hits_local_subcommands_bypass() {
+        let hooks = TestHooks::new(None, None);
+        let args = ["-Zunstable-options", "-C", "/wt", "run", "--", "x"];
+        assert_eq!(run(input(&args, Mode::Auto), &hooks).await, 0);
+        let calls = hooks.calls();
+        let mut want = owned(&["cargo"]);
+        want.extend(owned(&args));
+        assert_eq!(calls.exec, vec![want]);
+        assert_eq!(calls.touches, vec![PathBuf::from("/wt")]);
+    }
+
+    #[tokio::test]
+    async fn rbs_exec_of_a_non_cargo_command_keeps_its_dash_c() {
+        let mut local_script = vec![hello_msg("laptop")];
+        local_script.extend(job_events(0));
+        let local = FakeTransport::scripted(local_script);
+        let hooks = TestHooks::new(None, Some(local.clone()));
+        let mut inp = input(&[], Mode::Local);
+        inp.cargo_policy = false;
+        inp.argv = owned(&["make", "-C", "sub", "all"]);
+        assert_eq!(run(inp, &hooks).await, 0);
+        assert_eq!(submitted(&local).argv, owned(&["make", "-C", "sub", "all"]));
+        assert_eq!(submitted(&local).cwd, PathBuf::from("/w"));
     }
 }

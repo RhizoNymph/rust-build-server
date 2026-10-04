@@ -19,58 +19,78 @@ Logging: `tracing-subscriber` to stderr, filter from `RBS_LOG` (default `warn`),
 every line prefixed `rbs: ` (custom `MakeWriter`) so agent transcripts show why
 a build ran where it did.
 
-## Subcommand detection (`ShimInput::subcommand`)
-Cargo's own grammar is `cargo [+toolchain] [flags] <subcommand> [args]`: a
-`+<name>` toolchain override, if present, can *only* appear at `argv[1]`
-(immediately after the program name — this is a rustup proxy convention, not
-cargo's own parser, and rustup itself only ever looks at that one position).
-Everything downstream that needs "the subcommand" — `is_passthrough`, the
-`local_subcommands` bypass, `COMPILING_SUBCOMMANDS`/`wants_touch`, and the
-post-build `== Some("build")` gate — goes through `ShimInput::subcommand()`,
-which:
-1. Checks `argv[1]` for a `+` prefix (`ShimInput::toolchain_override`,
-   computed once in `from_env`/stored on the struct). If present, that token
-   is the override (without the `+`), and the "subcommand position" shifts
-   to `argv[2]`.
-2. Returns whatever is at the subcommand position — the real subcommand, or
-   a leading flag (`-v`, `--locked`, …) if the invocation has one there.
+## Subcommand detection (`cargo_args::CargoArgs`)
+Cargo's grammar is `cargo [+toolchain] [global options…] <subcommand> [args]`.
+`CargoArgs::parse(argv)` (pure; `None` when `argv[0]`'s file name is not
+`cargo`, so `rbs exec -- make -C dir` is never reinterpreted) walks it:
+1. `argv[1]` with a `+` prefix is the toolchain override (rustup only looks
+   at that one position; `toolchain_override_token`).
+2. Every following token that is a recognised global option is skipped:
+   - with a separate or attached value: `-Z <x>`/`-Z<x>`, `-C <dir>`/`-C<dir>`/`-C=<dir>`,
+     `--config <kv>`/`--config=<kv>`, `--color <c>`/`--color=<c>`;
+   - flags: `--locked`, `--offline`, `--frozen`, `-v`/`-vv`/`-vvv…`,
+     `--verbose`, `-q`, `--quiet`.
+3. The first token that is not one of those is the **head**:
+   - `Head::Info(flag)`: `-V`, `--version`, `-vV`, `--list`, `-h`, `--help`,
+     `--explain`/`--explain=<code>`;
+   - `Head::Unrecognized(flag)`: any other `-…` token; never guessed past;
+   - `Head::Missing`: argv ran out (bare `cargo`, `cargo -C dir`, or an
+     option whose value is missing);
+   - `Head::Subcommand(name)`: anything else.
 
-Leading flags are handled identically whether or not an override precedes
-them: `is_passthrough` already treats **any** token at the subcommand
-position that starts with `-` as "run the real cargo locally, don't try to
-parse further" (this predates toolchain-override support and is unchanged;
-see the passthrough rule below). So `cargo +stable -v build` and `cargo -v
-build` both resolve to a leading-flag token and both go straight to the real
-cargo — the override, if any, rides along in the full `argv` that gets
-forwarded, so it is still honoured by whichever cargo actually runs it. Only
-`cargo +<toolchain> <subcommand> …` with no intervening flags reaches the
-normal subcommand-aware logic below with the correct subcommand.
+Every subcommand-dependent decision in `run()` (passthrough, the
+`local_subcommands` bypass, `COMPILING_SUBCOMMANDS`/`wants_touch`, the
+post-build `== Some("build")` gate) goes through `ShimInput::subcommand()` /
+`ShimInput::passthrough()`, which read the parse. The parse borrows the argv,
+so it can never go stale.
 
-**Before this detection existed** (fixed in the `+toolchain`-override PR),
-`subcommand()` always returned `argv[1]` unconditionally. For any
-`+toolchain`-prefixed invocation this returned the override token itself
-(e.g. `"+stable"`), which is never in `PASSTHROUGH_SUBCOMMANDS` and never
-`"build"`, so: `cargo +toolchain install` was wrongly **not** treated as
-passthrough (it got submitted as a remote job instead of running locally,
-so e.g. `cargo install --root /tmp/x` wrote its output on the *remote*
-host and the local directory never saw it); `cargo +toolchain run` skipped
-the `local_subcommands` bypass; and `cargo +toolchain build`'s post-build
-pull-and-link gate (`sub == Some("build")`) never matched, so a successful
-remote build was never pulled back or locally relinked.
+`-C <dir>` handling:
+- **Effective cwd.** `cargo_args::effective_cwd(process_cwd, argv)` =
+  `process_cwd.join(dir)` (absolute `dir` replaces it), canonicalised like
+  `current_dir()` is (lexical join if it does not exist, so the real cargo
+  reports the error). `main.rs::run_chain` computes it *before* loading the
+  config and passes it to `ShimInput::from_env` as `cwd`. So config
+  discovery (`.rbs.toml`), pin detection (`pinned`), the toolchain
+  fingerprint, `workspace_root` (the rsync source and the kache pull root),
+  `JobRequest.cwd` (the remote/local job's cwd) and the store-touch
+  workspace all use the `-C` directory.
+- **Forwarding.** Jobs get `ShimInput::job_argv()` = argv with every
+  pre-subcommand `-C` token (and its separate value) removed; everything else
+  (`+toolchain`, `-Zunstable-options`, `--config`, `--locked`, `-v`, …) is
+  forwarded in place. `-Zunstable-options` stays: it is still accepted
+  without `-C` on nightly (and `-C` itself needs nightly). A `-C` after the
+  subcommand belongs to the subcommand and is kept.
+- **Local exec** (passthrough, `local_subcommands`, plain mode/backend,
+  fingerprint fallback, post-build relink) always gets the original argv,
+  `-C` included: the process cwd is unchanged, so the real cargo resolves
+  `-C` exactly as the user wrote it.
+
+**Before this** (fixed on `fix/shim-global-flags`), `subcommand()` took
+`argv[1]` (or `argv[2]` after `+toolchain`) and `is_passthrough` treated any
+token starting with `-` as "run the real cargo locally". So every invocation
+with a leading global option — notably agents' `cargo -Zunstable-options -C
+/path/to/worktree test -p foo` — silently ran on the laptop, logged only at
+debug, and never reached the remote. (The `+toolchain` PR before it fixed the
+same class of bug for `+toolchain` only.)
 
 ## Shim control flow (`shim::run`)
 ```
 0. if RBS_SHIM_ACTIVE=1 in env → exec real cargo immediately (recursion guard; main.rs)
-1. cfg = rbs_config::load(cwd); input = ShimInput::from_env (cwd, argv=["cargo",…],
+1. cwd = cargo_args::effective_cwd(current_dir, argv) (the `-C` dir, if any);
+   cfg = rbs_config::load(cwd); input = ShimInput::from_env (cwd, argv=["cargo",…],
    env = filter_env(allowlist), identity = hostname/pid/RBS_LABEL, tty = stdout isatty,
    toolchain_override = the "+<name>" token at argv[1], if any)
 2. mode == plain → exec real cargo
-   passthrough (cargo policy only): no subcommand, a leading flag (`-V`, `--list`),
-   or `ShimInput::subcommand()` ∈ PASSTHROUGH_SUBCOMMANDS (metadata, locate-project,
-   fmt, add, update, clean, install, …) → exec real cargo (full argv, override
-   included). Structural guard: `cargo -V`/`cargo metadata` from any tool
-   (including rbs's own fingerprinting) can never become a job.
-   subcommand() ∈ policy.local_subcommands (cargo policy only) → exec real cargo
+   passthrough (cargo policy only; `ShimInput::passthrough()` →
+   `PassthroughReason`): no subcommand after the global options, an info flag
+   (`-V`, `--version`, `--list`, `-h`, `--help`, `--explain`), an unrecognised
+   global flag, or a subcommand ∈ PASSTHROUGH_SUBCOMMANDS (metadata,
+   locate-project, fmt, add, update, clean, install, …) → `info!(reason, argv)`
+   and exec real cargo (full original argv). Structural guard: `cargo -V`/`cargo
+   metadata` from any tool (including rbs's own fingerprinting) can never
+   become a job.
+   subcommand() ∈ policy.local_subcommands (cargo policy only) →
+   `info!(reason="local_subcommands", …)` and exec real cargo
 3. fp = rbs_toolchain::fingerprint(cwd, input.toolchain_override.as_deref())
    (auto: failure → warn + plain; forced: exit 1). An explicit override makes
    `rustc`/`cargo` get invoked as `rustc +<name> -vV` / `cargo +<name> -V`
@@ -151,7 +171,8 @@ discovered later in the chain; failure there falls through like any other).
 
 ## Files
 - `crates/rbs-client/src/main.rs` — argv[0] dispatch (`invoked_as_cargo`), clap CLI (incl. `rbs store-touch`), logging init, `RealHooks` (production `shim::Hooks`; `spawn_touch` uses `self_spawn::command`), signal future (SIGINT/SIGTERM).
-- `crates/rbs-client/src/shim.rs` — `ShimInput` (incl. `toolchain_override`, `subcommand()`, `hard_mismatch()`), `toolchain_override_token(argv)`, `Hooks` trait (remote/local transports, `fingerprint(cwd, toolchain)`, workspace_root, push, pull, exec_local, spawn_touch, stdout, stderr, cancel_signal), `run(input, &hooks) -> i32`, `submit` (event pump + cancel forwarding), `COMPILING_SUBCOMMANDS`.
+- `crates/rbs-client/src/cargo_args.rs` — cargo command-line grammar: `CargoArgs::parse(argv) -> Option<CargoArgs>` (`toolchain`, `chdir`, `head`, `subcommand()`, `job_argv()`, `workdir(process_cwd)`), `Head`, `effective_cwd(process_cwd, argv)`, `toolchain_override_token(argv)`, `PassthroughReason` (Display), `passthrough_reason(head, table)`.
+- `crates/rbs-client/src/shim.rs` — `ShimInput` (`cwd` = effective cwd, incl. `toolchain_override`, `cargo_args()`, `subcommand()`, `passthrough()`, `job_argv()`, `hard_mismatch()`), `PASSTHROUGH_SUBCOMMANDS`, `Hooks` trait (remote/local transports, `fingerprint(cwd, toolchain)`, workspace_root, push, pull, exec_local, spawn_touch, stdout, stderr, cancel_signal), `run(input, &hooks) -> i32`, `submit` (event pump + cancel forwarding), `COMPILING_SUBCOMMANDS`.
 - `crates/rbs-client/src/backend.rs` — `Backend`, `RemoteProbe`, `SkipReason`, `Decision`, `select()`.
 - `crates/rbs-client/src/transport.rs` — `Transport` / `Conn` traits (boxed futures, object-safe), `Framed<R,W>` newline-JSON duplex, `UnixTransport`, `SshTransport` (`ssh -o BatchMode=yes -o ConnectTimeout=<ceil secs> <host> rbs proxy`, child kept alive by the conn, killed on drop), `FakeTransport` (test-only: scripted replies, records sends, counts connects), `probe()`, `hello()`, `probe_with_timeout()`.
 - `crates/rbs-client/src/local.rs` — `LocalTransport` (unix socket + autostart/retry; autostart spawn uses `self_spawn::command`).
@@ -176,8 +197,20 @@ discovered later in the chain; failure there falls through like any other).
   and links identically to plain `build` and fingerprints with the override
   (asserted via the `fingerprinted_with` test hook); a mismatch under
   `+toolchain` is a hard error even with `pinned = false`; `+toolchain -v
-  build` and plain `-v build` are both passthrough (leading-flag handling is
-  unchanged by override support).
+  build` and plain `-v build` go to the backend chain like plain `build`.
+  Global-option matrix: `-Zunstable-options -C /wt test -p foo` reaches the
+  remote with cwd `/wt` (workspace root, push, fingerprint and touch all in
+  `/wt`) and argv `cargo -Zunstable-options test -p foo`; a `-C` `build`
+  pulls in `/wt` and relinks with the original argv; `--config`/`--locked`/
+  `-vv`/`--color` are forwarded verbatim; `-C dir` with no subcommand, `-C
+  dir --version`, `--list`, `--explain`, `-C dir metadata` stay local with
+  the full argv; `rbs exec -- make -C …` is untouched.
+- `cargo_args`: table-driven head detection (plain, `-Z`/`-C`/`--config`/
+  `--color` in separate/attached/`=` forms, `+toolchain`, verbose/quiet,
+  info flags, missing subcommand, unrecognised flags), `subcommand()`,
+  non-cargo argv is not parsed, `job_argv()` drops only pre-subcommand `-C`,
+  `workdir()` (absolute/relative), `effective_cwd()` canonicalisation and
+  missing-dir fallback, `passthrough_reason`.
 - `real_cargo`: PATH walk skips the shim dir, CARGO_HOME / ~/.cargo preference, non-executables ignored, env of the exec'd command.
 - `local`: fails fast without autostart, spawn failure reported, autostart connects once the (fake, python3) server listens.
 - `self_spawn`: the built `Command`'s argv[0] is the override (not the program's file name), verified by actually spawning `/bin/sh -c 'printf %s "$0"'` and reading `$0` back — including the exact bug scenario where `program`'s path is a symlink literally named `cargo`.
@@ -189,7 +222,9 @@ discovered later in the chain; failure there falls through like any other).
 - Exit code of the agent's `cargo` == exit code of the job (or 1 for rbs errors; rbs errors go to stderr prefixed `rbs:`).
 - Interactive signals are forwarded as `Cancel`; the ssh child is killed when the connection is dropped.
 - Toolchain mismatch is contract-aware: if the workspace has a `rust-toolchain.toml`/`rust-toolchain` file (`ShimInput.pinned`, via `rbs_toolchain::find_toolchain_file`) **or** this invocation named an explicit `cargo +<toolchain> …` override (`ShimInput.toolchain_override`) — `ShimInput::hard_mismatch()` ORs the two — mismatch is a hard error with no fallback; with neither, the workspace gets a loud stderr warning ("pin the workspace to build remotely") and falls through to the next backend. The two sources are kept as separate fields rather than one merged into the other: `pinned` answers "does this workspace have a pin file" and `toolchain_override` answers "did this specific invocation name a toolchain", and only `hard_mismatch()` combines them.
-- A `+toolchain` override, when present, can only appear at `argv[1]` (cargo's own grammar); `ShimInput::subcommand()` skips it to find the real subcommand (or a leading flag) and is the single source every subcommand-dependent decision in `run()` reads from — see "Subcommand detection" above.
+- A `+toolchain` override, when present, can only appear at `argv[1]` (cargo's own grammar). `CargoArgs::parse` skips it and every recognised global option to find the head; it is the single source every subcommand-dependent decision in `run()` reads from — see "Subcommand detection" above. Unrecognised leading flags are never guessed past: they run the real cargo locally.
+- `ShimInput.cwd` is always the effective cwd (`-C` applied). Jobs never carry `-C` (their cwd *is* that dir); locally exec'd cargo always gets the original argv.
+- Passthrough and `local_subcommands` decisions are logged at `info` with a `reason` field (visible with `RBS_LOG=info`; the default filter is `warn`).
 - All fallbacks are logged at `warn` with the reason.
 - `rbs status` and the shim never contact the remote when `remote.enabled = false` or mode ∈ {local, plain}.
 - `invoked_as_cargo()` dispatch is purely on argv[0]'s file name. Every detached self-spawn of `self.exe` (store-touch after a build, local-server autostart) goes through `self_spawn::command`, which overrides argv[0] to `"rbs"` via `CommandExt::arg0`. Without this, when the running process was itself invoked as `cargo` through the shim hardlink/symlink, `self.exe`'s file name IS `cargo`, so the child's own `invoked_as_cargo()` would return `true` and it would re-enter the shim: `store-touch` got submitted as a remote/local *job* (`argv=["cargo","store-touch",…]`, failing with "could not find Cargo.toml") instead of running `Cmd::StoreTouch`, and the autostart child fell through toolchain fingerprinting instead of starting `rbs server`.

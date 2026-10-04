@@ -35,8 +35,11 @@ Overview:
       profile, then runs setup and doctor per host through a login shell.
   data_flow: |
     agent ── exec `cargo <args>` ──▶ cargo shim (rbs-client)
-      ├─ load Config; honor escape hatches (RBS_MODE=local|plain, RBS_LOCAL=1)
-      ├─ passthrough: no subcommand / leading flag / metadata-like subcommands → real cargo
+      ├─ parse `cargo [+toolchain] [global opts] <sub>` (client::cargo_args);
+      │    a `-C <dir>` becomes the effective cwd for everything below
+      ├─ load Config (from the effective cwd); honor escape hatches (RBS_MODE=local|plain, RBS_LOCAL=1)
+      ├─ passthrough: no subcommand / info flag (-V, --list, --help, --explain) /
+      │    unrecognized global flag / metadata-like subcommands → real cargo (logged at info)
       ├─ fingerprint local toolchain for the workspace (rbs-toolchain)
       ├─ select backend (client::backend):
       │    remote: `ssh node0 .local/bin/rbs proxy` → bridges stdio to node0's unix
@@ -50,7 +53,7 @@ Overview:
       │    plain:  exec real cargo with RUSTC_WRAPPER=kache.
       ├─ remote only: rsync worktree → node0 (same absolute path), gitignore
       │    filtered, target/ excluded (rbs-sync)
-      ├─ send JobRequest {cwd, argv, env allowlist, toolchain fp, priority}
+      ├─ send JobRequest {cwd, argv (minus `-C <dir>`), env allowlist, toolchain fp, priority}
       │    ◀── stream JobEvent::{Queued, Started, Stdout, Stderr, Exited}
       ├─ server: admission (tokens, MemAvailable, queue) → systemd-run scope →
       │    spawn cargo with MAKEFLAGS=--jobserver-auth=fifo:<pool> and
